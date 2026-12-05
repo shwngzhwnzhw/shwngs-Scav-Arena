@@ -22,12 +22,15 @@ internal static class Ambush
     /// A NavMesh point MinDistance..MaxDistance from the player, preferably out of the player's sight at
     /// crouch height (cover) and away from the other ambushers. Null if nothing was found.
     /// </summary>
+    private static readonly List<KeyValuePair<float, Vector3>> Candidates = new List<KeyValuePair<float, Vector3>>();
+    private static readonly NavMeshPath Path = new NavMeshPath();
+
     public static Vector3? FindSpot(BotOwner self, Player target)
     {
+        var t0 = Diag.Start();
         Vector3 me = target.Position;
         Vector3 eye = target.PlayerBones.Head.position;
-        Vector3? best = null;
-        float bestScore = float.MinValue;
+        Candidates.Clear();
         for (int i = 0; i < 30; i++)
         {
             Vector2 dir = Random.insideUnitCircle.normalized;
@@ -43,8 +46,20 @@ internal static class Ambush
             if (hidden) score += 10f;
             foreach (var kv in Spots)
                 if (kv.Key != self && (kv.Value - p).sqrMagnitude < 5f * 5f) score -= 5f;
-            if (score > bestScore) { bestScore = score; best = p; }
+            Candidates.Add(new KeyValuePair<float, Vector3>(score, p));
         }
+        // Best first; take the first one the scav can actually walk to (locked rooms are NavMesh islands).
+        Candidates.Sort((a, b) => b.Key.CompareTo(a.Key));
+        Vector3? best = null;
+        for (int i = 0; i < Candidates.Count && i < 3; i++)
+        {
+            if (NavMesh.CalculatePath(self.Position, Candidates[i].Value, NavMesh.AllAreas, Path) && Path.status == NavMeshPathStatus.PathComplete)
+            {
+                best = Candidates[i].Value;
+                break;
+            }
+        }
+        Diag.Stop("ambush spot", t0);
         return best;
     }
 }
@@ -133,7 +148,16 @@ internal class AmbushLogic : CustomLogic
             if (Time.time >= _nextPath)
             {
                 _nextPath = Time.time + 2f;
-                BotOwner.GoToPoint(spot, true, 1f, false, false);
+                var t0 = Diag.Start();
+                NavMeshPathStatus status = BotOwner.GoToPoint(spot, true, 1f, false, false, true, true);
+                Diag.Stop("ambush path", t0);
+                if (status != NavMeshPathStatus.PathComplete)
+                {
+                    // Unreachable after all: pick another spot (next search in 1 s).
+                    _spot = null;
+                    Ambush.Spots.Remove(BotOwner);
+                    BotOwner.StopMove();
+                }
             }
             return;
         }

@@ -38,6 +38,17 @@ public class Plugin : BaseUnityPlugin
     private ConfigEntry<float> _ambushMin, _ambushMax, _ambushLeave;
     private float _lastAmbushWave = -999f;
     private readonly List<float> _pendingAmbush = new List<float>();
+    private ConfigEntry<float> _spawnGap;
+    private ConfigEntry<bool> _prewarm, _logHitches;
+    // Spawns are queued and released one at a time (each one builds a whole bot on the main thread).
+    private readonly Queue<KeyValuePair<Candidate, bool>> _spawnQueue = new Queue<KeyValuePair<Candidate, bool>>();
+    private float _nextQueued;
+    // Creation data made ahead of time, so the gear bundle / pool work isn't in the same frame as the spawn.
+    private BotCreationData _warm;
+    private BotDifficulty _warmDifficulty;
+    private bool _warming;
+    private readonly Dictionary<BotOwner, float> _spawnedAt = new Dictionary<BotOwner, float>();
+    private static readonly Dictionary<BotOwner, Vector3> LastSearch = new Dictionary<BotOwner, Vector3>();
     private float _nextFarCheck;
     private ConfigEntry<float> _rushStop, _rushWalk, _rushFight;
     private ConfigEntry<KeyboardShortcut> _freecamKey;
@@ -117,6 +128,9 @@ public class Plugin : BaseUnityPlugin
         _camSens = Config.Bind(Sec, "Free Cam Mouse Sensitivity", 2f, new ConfigDescription("", new AcceptableValueRange<float>(0.1f, 10f)));
         _labels = Config.Bind(Sec, "Bot Labels", false, "Show labels over the mod's scavs also outside the free cam (in the free cam they are always shown)");
         _statusEvery = Config.Bind(Sec, "Status Log Interval", 5f, new ConfigDescription("Seconds. Writes each scav's distance and what it is doing to LogOutput.log. 0 = off", new AcceptableValueRange<float>(0f, 60f)));
+        _spawnGap = Config.Bind(Sec, "Spawn Gap", 0.75f, new ConfigDescription("Seconds between two spawns of the same wave (spreads the spawn hitches)", new AcceptableValueRange<float>(0f, 5f)));
+        _prewarm = Config.Bind(Sec, "Prepare Next Scav", true, "While Auto Scavs or Ambushers is on, the next scav's data and gear are prepared ahead of time");
+        _logHitches = Config.Bind(Sec, "Log Hitches", false, "Diagnostics: when a frame takes over 50 ms, write what the mod did in it to LogOutput.log");
         _showMessages = Config.Bind(Sec, "Show Messages", true, "Show a short message on screen after a key press");
         _spots = Config.Bind(Sec, "Saved Spots", "", "map=x,y,z,yaw;... (written by Save Spot Key)");
 
@@ -178,11 +192,17 @@ public class Plugin : BaseUnityPlugin
 
     private void Update()
     {
+        Diag.Enabled = _logHitches.Value;
+        if (Diag.Enabled)
+        {
+            string did = Diag.Take();
+            if (Time.unscaledDeltaTime > 0.05f) Logger.LogInfo($"hitch {Time.unscaledDeltaTime * 1000f:F0} ms, mod: {did}");
+        }
         GameWorld world = Singleton<GameWorld>.Instance;
         Player player = world?.MainPlayer;
         if (player == null || !player.HealthController.IsAlive)
         {
-            if (world == null) { Rush.Ours.Clear(); Ambush.Ours.Clear(); Ambush.Spots.Clear(); _ours.Clear(); _weapons.Clear(); _dead.Clear(); }
+            if (world == null) { Rush.Ours.Clear(); Ambush.Ours.Clear(); Ambush.Spots.Clear(); _ours.Clear(); _weapons.Clear(); _dead.Clear(); _spawnQueue.Clear(); _pending.Clear(); _pendingAmbush.Clear(); _warm = null; _spawnedAt.Clear(); LastSearch.Clear(); }
             return;
         }
 
@@ -223,12 +243,16 @@ public class Plugin : BaseUnityPlugin
             if (_relocate.Value && Time.time >= _nextFarCheck)
             {
                 _nextFarCheck = Time.time + 2f;
+                var t0 = Diag.Start();
                 RelocateFar(player);
+                Diag.Stop("far check", t0);
             }
             if (Time.time >= _nextCorpseCheck)
             {
                 _nextCorpseCheck = Time.time + 0.5f;
+                var t0 = Diag.Start();
                 CleanCorpses(world);
+                Diag.Stop("corpses", t0);
             }
             if (_autoWaves.Value && Time.time - _lastWave > _waveDelay.Value)
             {
@@ -241,15 +265,27 @@ public class Plugin : BaseUnityPlugin
                 if (missing > 0) StartWave(player, missing, true, true);
             }
 
+            if (_spawnQueue.Count > 0 && Time.time >= _nextQueued)
+            {
+                _nextQueued = Time.time + _spawnGap.Value;
+                var next = _spawnQueue.Dequeue();
+                BotSpawner sp = Singleton<IBotGame>.Instance?.BotsController?.BotSpawner;
+                if (sp != null) SpawnOne(sp, next.Key, next.Value, false);
+                else (next.Value ? _pendingAmbush : _pending).Clear();
+            }
+            if (_prewarm.Value && (_autoWaves.Value || _ambush.Value) && _spawnQueue.Count == 0 && !_warming && _warm == null) Prewarm();
+
             if (Time.time >= _nextHunt)
             {
                 _nextHunt = Time.time + _huntInterval.Value;
+                var th = Diag.Start();
                 foreach (BotOwner bot in _ours)
                 {
                     Hunt(bot, player);
                     string w = bot.GetPlayer?.HandsController?.Item?.Id;
                     if (w != null) _weapons[bot] = w;
                 }
+                Diag.Stop("hunt", th);
             }
         }
         catch (Exception e)
@@ -353,21 +389,65 @@ public class Plugin : BaseUnityPlugin
         });
 
         int count = Mathf.Min(size, all.Count);
-        for (int i = 0; i < count; i++) SpawnOne(spawner, all[i], ambush);
+        var t0 = Diag.Start();
+        for (int i = 0; i < count; i++)
+        {
+            (ambush ? _pendingAmbush : _pending).Add(Time.time);
+            _spawnQueue.Enqueue(new KeyValuePair<Candidate, bool>(all[i], ambush));
+        }
+        Diag.Stop("wave pick", t0);
         if (quiet) Logger.LogInfo($"auto/respawn: {count} {(ambush ? "ambusher" : "scav")}(s), {all[0].Dist:F0}-{all[count - 1].Dist:F0} m");
         else Say($"Wave: {count} scav(s), {all[0].Dist:F0}-{all[count - 1].Dist:F0} m");
     }
 
-    private async void SpawnOne(BotSpawner spawner, Candidate c, bool ambush)
+    private Task<BotCreationData> CreateData(BotSpawner spawner) =>
+        BotCreationData.Create(new GetProfileDataParams(EPlayerSide.Savage, WildSpawnType.assault, _difficulty.Value, 0f),
+            spawner._botCreator, 1, spawner);
+
+    private async void Prewarm()
     {
-        List<float> pending = ambush ? _pendingAmbush : _pending;
-        pending.Add(Time.time);
+        if (_warming || (_warm != null && _warmDifficulty == _difficulty.Value)) return;
+        BotSpawner spawner = Singleton<IBotGame>.Instance?.BotsController?.BotSpawner;
+        if (spawner == null) return;
+        _warming = true;
         try
         {
-            var data = await BotCreationData.Create(
-                new GetProfileDataParams(EPlayerSide.Savage, WildSpawnType.assault, _difficulty.Value, 0f),
-                spawner._botCreator, 1, spawner);
+            BotDifficulty diff = _difficulty.Value;
+            var t0 = Diag.Start();
+            BotCreationData data = await CreateData(spawner);
+            Diag.Stop("prepare", t0);
+            if (data != null && data.Count > 0) { _warm = data; _warmDifficulty = diff; }
+        }
+        catch (Exception e)
+        {
+            _log.LogWarning("prepare: " + e.Message);
+        }
+        finally
+        {
+            _warming = false;
+        }
+    }
+
+    private async void SpawnOne(BotSpawner spawner, Candidate c, bool ambush, bool retried)
+    {
+        List<float> pending = ambush ? _pendingAmbush : _pending;
+        try
+        {
+            BotCreationData data = null;
+            if (_warm != null && _warmDifficulty == _difficulty.Value && _warm.Count > 0) data = _warm;
+            _warm = null;
+            if (data == null) data = await CreateData(spawner);
+            if (data == null || data.Count == 0)
+            {
+                // The game sometimes hands back no profile ("generate profile with same id"): try once more.
+                _log.LogWarning("spawn: no bot profile" + (retried ? ", giving up" : ", retrying"));
+                if (!retried) SpawnOne(spawner, c, ambush, true);
+                else if (pending.Count > 0) pending.RemoveAt(0);
+                return;
+            }
+            var t0 = Diag.Start();
             spawner.SpawnBotsInZoneOnPositions(new List<ISpawnPoint> { c.Point }, c.Zone, data, bot => OnSpawned(bot, ambush));
+            Diag.Stop("spawn", t0);
         }
         catch (Exception e)
         {
@@ -381,13 +461,16 @@ public class Plugin : BaseUnityPlugin
         if (bot == null) return;
         List<float> pending = ambush ? _pendingAmbush : _pending;
         if (pending.Count > 0) pending.RemoveAt(0);
+        var t0 = Diag.Start();
         _ours.Add(bot);
+        _spawnedAt[bot] = Time.time;
         if (ambush) Ambush.Ours.Add(bot);
         else Rush.Ours.Add(bot);
         Player player = Singleton<GameWorld>.Instance?.MainPlayer;
         if (player != null) Logger.LogInfo($"spawned {bot.Profile?.Nickname} ({bot.Profile?.Info?.Settings?.Role}) at {Vector3.Distance(bot.Position, player.Position):F0} m{(ambush ? " [ambusher]" : "")}");
         if (_push.Value && !ambush) MakePushy(bot);
         if (player != null) Hunt(bot, player);
+        Diag.Stop("spawned", t0);
     }
 
     /// <summary>
@@ -423,7 +506,12 @@ public class Plugin : BaseUnityPlugin
             if (!group.IsEnemy(player)) group.AddEnemy(player, EBotEnemyCause.addPlayer);
             if (Ambush.Ours.Contains(bot)) return; // ambushers wait; telling them where you are makes them search
             group.ReportAboutEnemy(player, EEnemyPartVisibleType.Sence, bot);
-            group.AddPointToSearch(player.Position, 100f, bot);
+            // Each search point costs a NavMesh path; only add a new one when you've moved.
+            if (!LastSearch.TryGetValue(bot, out Vector3 last) || (last - player.Position).sqrMagnitude > 10f * 10f)
+            {
+                LastSearch[bot] = player.Position;
+                group.AddPointToSearch(player.Position, 100f, bot);
+            }
         }
         catch (Exception e)
         {
@@ -436,13 +524,15 @@ public class Plugin : BaseUnityPlugin
     /// <summary>Removes the mod's scavs that are too far (and out of view) and spawns the same number around you.</summary>
     private void RelocateFar(Player player)
     {
-        float far = _farDist.Value;
+        // Never closer than the spawn range + 30 m, or a scav could be removed right where it spawned.
+        float far = Mathf.Max(_farDist.Value, _maxDist.Value + 30f);
         int removed = 0; // regular scavs only; ambushers are refilled by their own count
         for (int i = _ours.Count - 1; i >= 0; i--)
         {
             BotOwner b = _ours[i];
             if (b == null || b.IsDead) continue;
             if ((b.Position - player.Position).sqrMagnitude < far * far) continue;
+            if (_spawnedAt.TryGetValue(b, out float at) && Time.time - at < 15f) continue;
             Vector3 head = b.GetPlayer != null ? b.GetPlayer.PlayerBones.Head.position : b.Position;
             if (OnScreen(head)) continue;
             try
@@ -473,6 +563,8 @@ public class Plugin : BaseUnityPlugin
         Rush.Ours.Remove(b);
         Ambush.Ours.Remove(b);
         Ambush.Spots.Remove(b);
+        _spawnedAt.Remove(b);
+        LastSearch.Remove(b);
     }
 
     // ---------------------------------------------------------------- corpses

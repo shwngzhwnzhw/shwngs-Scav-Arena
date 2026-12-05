@@ -59,7 +59,7 @@ internal class RushLayer : CustomLayer
 
 internal class RushLogic : CustomLogic
 {
-    private float _nextPath;
+    private float _nextPath, _backoffUntil;
     private Vector3 _pathTarget;
 
     public RushLogic(BotOwner botOwner) : base(botOwner) { }
@@ -86,12 +86,16 @@ internal class RushLogic : CustomLogic
         BotOwner.Steering.LookToMovingDirection();
         BotOwner.Sprint(Rush.Sprint && dist > Rush.WalkDistance && BotOwner.CanSprintPlayer);
 
-        if (Time.time >= _nextPath || (to - _pathTarget).sqrMagnitude > 4f)
+        if (Time.time >= _nextPath || (Time.time >= _backoffUntil && (to - _pathTarget).sqrMagnitude > 4f))
         {
             _nextPath = Time.time + 1f;
             _pathTarget = to;
             if (NavMesh.SamplePosition(to, out NavMeshHit hit, 3f, NavMesh.AllAreas)) to = hit.position;
-            BotOwner.GoToPoint(to, true, 1.5f, false, false);
+            // onlyShortTrie: an unreachable target costs one path query instead of one per AI core point on the map.
+            var t0 = Diag.Start();
+            NavMeshPathStatus status = BotOwner.GoToPoint(to, true, 1.5f, false, false, true, true);
+            Diag.Stop("rush path", t0);
+            if (status != NavMeshPathStatus.PathComplete) _nextPath = _backoffUntil = Time.time + 3f; // can't reach you from here: back off
         }
     }
 }
